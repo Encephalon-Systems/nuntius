@@ -6,6 +6,14 @@ No C library does its work: not curl, not OpenSSL. The name lookup and
 the sockets are the system's (through GNAT.Sockets); everything after is
 Ada.
 
+> [!WARNING]
+> **Nuntius's security is Sigillum's, and Sigillum has not been reviewed
+> by anyone outside this project.** Do not use Nuntius for anything whose
+> secrecy or integrity matters (passwords, payments, private data) until
+> it has been. See [Sigillum's warning](https://github.com/Encephalon-Systems/sigillum#sigillum).
+> Fetching public pictures for a reader, as Lector does, is the use it is
+> meant for today.
+
 ```ada
 with Nuntius.Client; use Nuntius.Client;
 ...
