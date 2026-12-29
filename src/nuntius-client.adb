@@ -99,15 +99,31 @@ package body Nuntius.Client is
       Answer.Detail := To_Unbounded_String (Detail);
    end Say;
 
-   --  One request, no redirect followed: the body (of a 200) into Part.
+   --  "GET /path HTTP/1.1" and its headers, for U.
+   function Request_For (U : URL) return String is
+      CRLF      : constant String := ASCII.CR & ASCII.LF;
+      Port_Part : constant String :=
+        (if U.Port = 443 then "" else ":" & Natural'Image (U.Port) (2 .. Natural'Image (U.Port)'Last));
+   begin
+      return "GET " & Path (U) & " HTTP/1.1" & CRLF
+        & "Host: " & Host (U) & Port_Part & CRLF
+        & "User-Agent: " & User_Agent & CRLF
+        & "Accept: */*" & CRLF
+        & "Accept-Encoding: identity" & CRLF
+        & "Connection: close" & CRLF & CRLF;
+   end Request_For;
+
+   --  One request, no redirect followed: the body (of a 200) to Sink. The
+   --  steps, in order: the trusted roots, a connection, the handshake, the
+   --  records exchanged until the response is read, the close, and what
+   --  became of it all, said in Answer.
    procedure Fetch_Once
      (U : URL; Sink : not null access procedure (Data : Byte_Array); Max_Bytes : Natural; Deadline : Time;
       Answer : out Result; Next : out Unbounded_String)
    is
       Trust   : Trust_Access;
-      S       : Session_Access := new Sigillum.TLS.Session;
+      S       : constant Session_Access := new Sigillum.TLS.Session;
       Socket  : Socket_Type;
-      Joined  : Boolean := False;
       Reader  : Nuntius.HTTP.Reader;
       Asked   : Boolean := False;
       Buffer  : Byte_Array (0 .. 32_767);
@@ -115,6 +131,43 @@ package body Nuntius.Client is
 
       function Left return Duration is (Duration'Max (0.0, Deadline - Clock));
 
+      --  The name looked up, then each of its addresses tried until one
+      --  answers. False (and Answer said) when none does.
+      function Connected return Boolean is
+         function Look_Up return Address_Info_Array is
+         begin
+            return Get_Address_Info (Host (U), Natural'Image (U.Port) (2 .. Natural'Image (U.Port)'Last),
+                                     Family_Unspec, Socket_Stream);
+         exception
+            when Socket_Error | Host_Error =>
+               return Found : Address_Info_Array (1 .. 0);
+         end Look_Up;
+         Found  : constant Address_Info_Array := Look_Up;
+         Status : Selector_Status;
+      begin
+         if Found'Length = 0 then
+            Say (Answer, No_Such_Host, Host (U));
+            return False;
+         end if;
+         for A of Found loop
+            exit when Left = 0.0;
+            begin
+               Create_Socket (Socket, A.Addr.Family);
+               Connect_Socket (Socket, A.Addr, Duration'Min (Left, 15.0), Status => Status);
+               if Status = Completed then
+                  return True;
+               end if;
+               Close_Socket (Socket);
+            exception
+               when Socket_Error =>
+                  Close_Socket (Socket);
+            end;
+         end loop;
+         Say (Answer, (if Left = 0.0 then Timed_Out else Unreachable), Host (U));
+         return False;
+      end Connected;
+
+      --  The session's waiting records, sent in full.
       procedure Flush is
       begin
          while Sigillum.TLS.Pending (S.all) > 0 loop
@@ -135,6 +188,26 @@ package body Nuntius.Client is
             end;
          end loop;
       end Flush;
+
+      --  The client hello sent, from fresh random bytes. False (and Answer
+      --  said) when the system gives none.
+      function Hello_Sent return Boolean is
+         Hello_Random, Session_Id, Secret : Byte_Array (0 .. 31);
+         Ok_1, Ok_2, Ok_3 : Boolean;
+      begin
+         Random (Hello_Random, Ok_1);
+         Random (Session_Id, Ok_2);
+         Random (Secret, Ok_3);
+         if not (Ok_1 and Ok_2 and Ok_3) then
+            Sigillum.Wipe (Secret);
+            Say (Answer, Secure_Failed, "no random bytes from /dev/urandom");
+            return False;
+         end if;
+         Sigillum.TLS.Begin_Handshake (S.all, Host (U), Hello_Random, Session_Id, Secret, Now);
+         Sigillum.Wipe (Secret);
+         Flush;
+         return True;
+      end Hello_Sent;
 
       --  Plain bytes from the session, through the HTTP reader, to Sink.
       procedure Drain is
@@ -157,84 +230,53 @@ package body Nuntius.Client is
          end loop;
       end Drain;
 
-      Hello_Random, Session_Id, Secret : Byte_Array (0 .. 31);
-      Random_Ok : Boolean := True;
-      Ok        : Boolean;
-   begin
-      Answer := (What => Malformed, Status => 0, Detail => Null_Unbounded_String);
-      Next := Null_Unbounded_String;
-      Roots.Get (Trust);
-      if Trust.Count = 0 then
-         Say (Answer, Untrusted, "no trusted roots were found on this system");
-         return;
-      end if;
-
-      --  The name, then each of its addresses until one answers.
-      declare
-         function Look_Up return Address_Info_Array is
-         begin
-            return Get_Address_Info (Host (U), Natural'Image (U.Port) (2 .. Natural'Image (U.Port)'Last),
-                                     Family_Unspec, Socket_Stream);
-         exception
-            when Socket_Error | Host_Error =>
-               return Found : Address_Info_Array (1 .. 0);
-         end Look_Up;
-         Found  : constant Address_Info_Array := Look_Up;
-         Status : Selector_Status;
+      --  The request, sent once, as soon as the handshake is done.
+      procedure Ask_When_Open is
+         Ok : Boolean;
       begin
-         if Found'Length = 0 then
-            Say (Answer, No_Such_Host, Host (U));
-            return;
-         end if;
-         for A of Found loop
-            exit when Left = 0.0;
+         if Sigillum.TLS.State (S.all) = Sigillum.TLS.Open and then not Asked then
+            Asked := True;
+            declare
+               Request : constant String := Request_For (U);
             begin
-               Create_Socket (Socket, A.Addr.Family);
-               Connect_Socket (Socket, A.Addr, Duration'Min (Left, 15.0), Status => Status);
-               if Status = Completed then
-                  Joined := True;
-                  exit;
-               end if;
-               Close_Socket (Socket);
-            exception
-               when Socket_Error =>
-                  Close_Socket (Socket);
+               Sigillum.TLS.Send (S.all, [for I in 0 .. Request'Length - 1 =>
+                                             Character'Pos (Request (Request'First + I))], Ok);
             end;
-         end loop;
-      end;
-      if not Joined then
-         Say (Answer, (if Left = 0.0 then Timed_Out else Unreachable), Host (U));
-         return;
-      end if;
-
-      Random (Hello_Random, Ok);
-      Random_Ok := Random_Ok and then Ok;
-      Random (Session_Id, Ok);
-      Random_Ok := Random_Ok and then Ok;
-      Random (Secret, Ok);
-      Random_Ok := Random_Ok and then Ok;
-      if not Random_Ok then
-         Close_Socket (Socket);
-         Say (Answer, Secure_Failed, "no random bytes from /dev/urandom");
-         return;
-      end if;
-      Nuntius.HTTP.Start (Reader, Max_Bytes);
-      Sigillum.TLS.Begin_Handshake (S.all, Host (U), Hello_Random, Session_Id, Secret, Now);
-      Sigillum.Wipe (Secret);
-      Flush;
-
-      loop
-         exit when Nuntius.HTTP.Stage_Of (Reader) in Nuntius.HTTP.Done | Nuntius.HTTP.Broken;
-         exit when Sigillum.TLS.State (S.all) in Sigillum.TLS.Closed | Sigillum.TLS.Failed;
-         if Left = 0.0 then
-            Say (Answer, Timed_Out, Host (U));
-            exit;
          end if;
-         declare
-            Raw  : Stream_Element_Array (1 .. 16_384);
-            Last : Stream_Element_Offset;
-            Ends : Boolean := False;
-         begin
+      end Ask_When_Open;
+
+      --  Bytes from the socket, into the session record by record: asking
+      --  once the handshake is done, and draining what it decrypts.
+      procedure Take_In (Data : Byte_Array) is
+         From : Natural := Data'First;
+         Used : Natural;
+      begin
+         while From <= Data'Last loop
+            Sigillum.TLS.Receive (S.all, Trust.all, Data (From .. Data'Last), Used);
+            From := From + Used;
+            Ask_When_Open;
+            Drain;
+            if Sigillum.TLS.State (S.all) = Sigillum.TLS.Closed then
+               Nuntius.HTTP.Closed (Reader);
+            end if;
+            exit when Used = 0 and then Sigillum.TLS.Readable (S.all) = 0;
+         end loop;
+      end Take_In;
+
+      --  Records exchanged until the response is read, the session ends,
+      --  the connection ends or the time runs out.
+      procedure Exchange is
+         Raw  : Stream_Element_Array (1 .. 16_384);
+         Last : Stream_Element_Offset;
+         Ends : Boolean;
+      begin
+         loop
+            exit when Nuntius.HTTP.Stage_Of (Reader) in Nuntius.HTTP.Done | Nuntius.HTTP.Broken;
+            exit when Sigillum.TLS.State (S.all) in Sigillum.TLS.Closed | Sigillum.TLS.Failed;
+            if Left = 0.0 then
+               Say (Answer, Timed_Out, Host (U));
+               exit;
+            end if;
             Set_Socket_Option (Socket, Socket_Level, (Receive_Timeout, Duration'Min (Left, 5.0)));
             begin
                Receive_Socket (Socket, Raw, Last);
@@ -242,6 +284,7 @@ package body Nuntius.Client is
             exception
                when Socket_Error =>
                   Last := 0;   --  the wait ran out: look at the time again
+                  Ends := False;
             end;
             if Ends then
                --  The connection ended. Without close_notify a body read
@@ -251,63 +294,31 @@ package body Nuntius.Client is
                end if;
                exit;
             end if;
-            declare
-               Data : Byte_Array (0 .. Natural (Last) - 1);
-               From : Natural := 0;
-               Used : Natural;
-            begin
-               for I in Data'Range loop
-                  Data (I) := Byte (Raw (Stream_Element_Offset (I) + 1));
-               end loop;
-               while From < Data'Length loop
-                  Sigillum.TLS.Receive (S.all, Trust.all, Data (From .. Data'Last), Used);
-                  From := From + Used;
-                  if Sigillum.TLS.State (S.all) = Sigillum.TLS.Open and then not Asked then
-                     Asked := True;
-                     declare
-                        Port_Part : constant String :=
-                          (if U.Port = 443 then ""
-                           else ":" & Natural'Image (U.Port) (2 .. Natural'Image (U.Port)'Last));
-                        CRLF      : constant String := ASCII.CR & ASCII.LF;
-                        Request   : constant String :=
-                          "GET " & Path (U) & " HTTP/1.1" & CRLF
-                          & "Host: " & Host (U) & Port_Part & CRLF
-                          & "User-Agent: " & User_Agent & CRLF
-                          & "Accept: */*" & CRLF
-                          & "Accept-Encoding: identity" & CRLF
-                          & "Connection: close" & CRLF & CRLF;
-                     begin
-                        Sigillum.TLS.Send (S.all, [for I in 0 .. Request'Length - 1 =>
-                                                      Character'Pos (Request (Request'First + I))], Ok);
-                     end;
-                  end if;
-                  Drain;
-                  if Sigillum.TLS.State (S.all) = Sigillum.TLS.Closed then
-                     Nuntius.HTTP.Closed (Reader);
-                  end if;
-                  exit when Used = 0 and then Sigillum.TLS.Readable (S.all) = 0;
-               end loop;
-            end;
+            Take_In ([for I in 0 .. Natural (Last) - 1 => Byte (Raw (Stream_Element_Offset (I) + 1))]);
             Flush;
-         end;
-      end loop;
-      if Sigillum.TLS.State (S.all) = Sigillum.TLS.Open then
-         Sigillum.TLS.Close (S.all);
-         begin
-            Flush;
-         exception
-            when Socket_Error => null;
-         end;
-      end if;
-      Close_Socket (Socket);
+         end loop;
+      end Exchange;
 
-      Answer.Status := Nuntius.HTTP.Status (Reader);
-      if Answer.What = Timed_Out then
-         null;
-      elsif Sigillum.TLS.State (S.all) in Sigillum.TLS.Idle | Sigillum.TLS.Handshaking then
-         Say (Answer, Secure_Failed, "the connection ended during the handshake");
-      elsif Sigillum.TLS.State (S.all) = Sigillum.TLS.Failed then
-         case Sigillum.TLS.Failure (S.all) is
+      --  close_notify sent if the session is still open, then the socket
+      --  closed.
+      procedure Hang_Up is
+      begin
+         if Sigillum.TLS.State (S.all) = Sigillum.TLS.Open then
+            Sigillum.TLS.Close (S.all);
+            begin
+               Flush;
+            exception
+               when Socket_Error => null;
+            end;
+         end if;
+         Close_Socket (Socket);
+      end Hang_Up;
+
+      --  Why the session failed, in the caller's words.
+      procedure Say_Failure is
+         Why : constant Sigillum.TLS.Problem := Sigillum.TLS.Failure (S.all);
+      begin
+         case Why is
             when Sigillum.TLS.Untrusted =>
                Say (Answer, Untrusted, "its certificate does not lead to a trusted root");
             when Sigillum.TLS.Wrong_Host =>
@@ -316,30 +327,61 @@ package body Nuntius.Client is
                Say (Answer, Untrusted, "its certificate is out of date");
             when others =>
                Say (Answer, Secure_Failed,
-                    Sigillum.TLS.Failure (S.all)'Image
-                    & (if Sigillum.TLS.Failure (S.all) = Sigillum.TLS.Alert
-                       then Sigillum.TLS.Alert_Code (S.all)'Image else ""));
+                    Why'Image & (if Why = Sigillum.TLS.Alert then Sigillum.TLS.Alert_Code (S.all)'Image else ""));
          end case;
-      elsif Nuntius.HTTP.Stage_Of (Reader) = Nuntius.HTTP.Done then
-         if Answer.Status = 200 then
-            Say (Answer, Fetched);
+      end Say_Failure;
+
+      --  What became of the request: fetched, refused (with where a
+      --  redirect points), or why it went wrong.
+      procedure Judge is
+      begin
+         Answer.Status := Nuntius.HTTP.Status (Reader);
+         if Answer.What = Timed_Out then
+            null;
+         elsif Sigillum.TLS.State (S.all) in Sigillum.TLS.Idle | Sigillum.TLS.Handshaking then
+            Say (Answer, Secure_Failed, "the connection ended during the handshake");
+         elsif Sigillum.TLS.State (S.all) = Sigillum.TLS.Failed then
+            Say_Failure;
+         elsif Nuntius.HTTP.Stage_Of (Reader) = Nuntius.HTTP.Done then
+            if Answer.Status = 200 then
+               Say (Answer, Fetched);
+            else
+               Say (Answer, Refused, "the server answered" & Answer.Status'Image);
+               Next := To_Unbounded_String (Nuntius.HTTP.Location (Reader));
+            end if;
          else
-            Say (Answer, Refused, "the server answered" & Answer.Status'Image);
-            Next := To_Unbounded_String (Nuntius.HTTP.Location (Reader));
+            case Nuntius.HTTP.Why (Reader) is
+               when Nuntius.HTTP.Too_Large => Say (Answer, Too_Large);
+               when Nuntius.HTTP.Malformed => Say (Answer, Malformed);
+               when others => Say (Answer, Cut_Short);
+            end case;
+            --  A redirect's head is enough, whatever became of its body.
+            if Answer.Status in 301 | 302 | 303 | 307 | 308 then
+               Next := To_Unbounded_String (Nuntius.HTTP.Location (Reader));
+               Say (Answer, Refused, "the server answered" & Answer.Status'Image);
+            end if;
          end if;
-      else
-         case Nuntius.HTTP.Why (Reader) is
-            when Nuntius.HTTP.Too_Large => Say (Answer, Too_Large);
-            when Nuntius.HTTP.Malformed => Say (Answer, Malformed);
-            when others => Say (Answer, Cut_Short);
-         end case;
-         --  A redirect's head is enough, whatever became of its body.
-         if Answer.Status in 301 | 302 | 303 | 307 | 308 then
-            Next := To_Unbounded_String (Nuntius.HTTP.Location (Reader));
-            Say (Answer, Refused, "the server answered" & Answer.Status'Image);
-         end if;
+      end Judge;
+
+   begin
+      Answer := (What => Malformed, Status => 0, Detail => Null_Unbounded_String);
+      Next := Null_Unbounded_String;
+      Roots.Get (Trust);
+      if Trust.Count = 0 then
+         Say (Answer, Untrusted, "no trusted roots were found on this system");
+         return;
       end if;
-      pragma Unreferenced (S);
+      if not Connected then
+         return;
+      end if;
+      Nuntius.HTTP.Start (Reader, Max_Bytes);
+      if not Hello_Sent then
+         Close_Socket (Socket);
+         return;
+      end if;
+      Exchange;
+      Hang_Up;
+      Judge;
    exception
       when Socket_Error =>
          Close_Socket (Socket);
