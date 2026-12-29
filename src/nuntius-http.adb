@@ -49,9 +49,108 @@ package body Nuntius.HTTP with SPARK_Mode is
       H          : constant String := R.Head (1 .. R.Head_Size);
       Line_Start : Positive := 1;
       First_Line : Boolean := True;
-      Length     : Long_Long_Integer := -1;
+      Length     : Long_Long_Integer := -1;   --  from Content-Length; -1 for none
       Chunking   : Boolean := False;
-      Coded      : Boolean := False;
+      Coded      : Boolean := False;          --  a transfer coding not asked for
+      Ok         : Boolean;
+
+      --  The status line, "HTTP/1.1 200 Reason": its code into R.Code.
+      procedure Read_Status (Line : String; Ok : out Boolean) is
+      begin
+         Ok := Line'Length >= 12 and then Line (Line'First .. Line'First + 6) = "HTTP/1."
+           and then Line (Line'First + 7) in '0' | '1' and then Line (Line'First + 8) = ' '
+           and then (for all I in 9 .. 11 => Line (Line'First + I) in '0' .. '9')
+           and then (Line'Length = 12 or else Line (Line'First + 12) = ' ');
+         if Ok then
+            R.Code := 100 * Digit (Line (Line'First + 9)) + 10 * Digit (Line (Line'First + 10))
+              + Digit (Line (Line'First + 11));
+         end if;
+      end Read_Status;
+
+      --  A Content-Length value: digits only, at most 15 of them, and the
+      --  same as any length given before it.
+      procedure Read_Length (Value : String; Ok : out Boolean) is
+         V : Long_Long_Integer := 0;
+      begin
+         Ok := Value'Length in 1 .. 15 and then (for all C of Value => C in '0' .. '9');
+         if not Ok then
+            return;
+         end if;
+         for C of Value loop
+            pragma Loop_Invariant (V in 0 .. 10**15 - 1);   --  for the prover
+            V := (V * 10 + Long_Long_Integer (Digit (C))) mod 10**15;
+         end loop;
+         Ok := Length < 0 or else Length = V;   --  two lengths that differ are refused
+         Length := V;
+      end Read_Length;
+
+      --  One header line, "Name: value". Only the three that decide how the
+      --  body is read, and where a redirect points, are kept.
+      procedure Read_Header (Line : String; Ok : out Boolean)
+      with Pre => Line'Last < Integer'Last   --  for the prover: Line is a slice of the head
+      is
+         Colon : Natural := 0;
+      begin
+         for I in Line'Range loop
+            pragma Loop_Invariant (Colon = 0);   --  for the prover
+            if Line (I) = ':' then
+               Colon := I;
+               exit;
+            end if;
+         end loop;
+         --  No name, or space before the colon: refused, as a way to smuggle.
+         Ok := Colon > Line'First and then Colon <= Line'Last and then Line (Colon - 1) not in ' ' | ASCII.HT;
+         if not Ok then
+            return;
+         end if;
+         declare
+            Name  : constant String := Line (Line'First .. Colon - 1);
+            Value : constant String := Trim (Line (Colon + 1 .. Line'Last));
+         begin
+            if Same_Name (Name, "content-length") then
+               Read_Length (Value, Ok);
+            elsif Same_Name (Name, "transfer-encoding") then
+               if Same_Name (Value, "chunked") and then not Chunking and then not Coded then
+                  Chunking := True;
+               else
+                  Coded := True;   --  gzip and the rest: not asked for, not read
+               end if;
+            elsif Same_Name (Name, "location") then
+               Ok := Value'Length <= Max_Location;
+               if Ok then
+                  R.Where (1 .. Value'Length) := Value;
+                  R.Where_Size := Value'Length;
+               end if;
+            end if;
+         end;
+      end Read_Header;
+
+      --  How the body is read, from what the head said.
+      procedure Choose_Body is
+      begin
+         R.Phase := Reading_Body;
+         if R.Code in 204 | 304 then
+            R.Kind := No_Body;
+            R.Phase := Done;
+         elsif Chunking then
+            R.Kind := Chunked;
+            R.Step := Size;
+            R.Remaining := 0;
+         elsif Length >= 0 then
+            if Length > Long_Long_Integer (R.Max_Body) then
+               Break (R, Too_Large);
+               return;
+            end if;
+            R.Kind := By_Length;
+            R.Remaining := Length;
+            if Length = 0 then
+               R.Phase := Done;
+            end if;
+         else
+            R.Kind := Until_Close;
+         end if;
+      end Choose_Body;
+
    begin
       R.Where_Size := 0;
       while Line_Start <= H'Last loop
@@ -69,77 +168,18 @@ package body Nuntius.HTTP with SPARK_Mode is
                Line : constant String := H (Line_Start .. Line_End - 1);
             begin
                if First_Line then
-                  --  "HTTP/1.1 200 Reason"
-                  if Line'Length < 12 or else Line (Line'First .. Line'First + 6) /= "HTTP/1."
-                    or else Line (Line'First + 7) not in '0' | '1' or else Line (Line'First + 8) /= ' '
-                    or else (for some I in 9 .. 11 => Line (Line'First + I) not in '0' .. '9')
-                    or else (Line'Length > 12 and then Line (Line'First + 12) /= ' ')
-                  then
-                     Break (R, Malformed);
-                     return;
-                  end if;
-                  R.Code := 100 * Digit (Line (Line'First + 9)) + 10 * Digit (Line (Line'First + 10))
-                    + Digit (Line (Line'First + 11));
+                  Read_Status (Line, Ok);
                   First_Line := False;
                elsif Line'Length = 0 then
                   exit;   --  the end of the head
                elsif Line (Line'First) in ' ' | ASCII.HT then
-                  Break (R, Malformed);   --  a folded header: obsolete, and a way to smuggle
-                  return;
+                  Ok := False;   --  a folded header: obsolete, and a way to smuggle
                else
-                  declare
-                     Colon : Natural := 0;
-                  begin
-                     for I in Line'Range loop
-                        if Line (I) = ':' then
-                           Colon := I;
-                           exit;
-                        end if;
-                     end loop;
-                     if Colon <= Line'First or else Line (Colon - 1) in ' ' | ASCII.HT then
-                        Break (R, Malformed);
-                        return;
-                     end if;
-                     declare
-                        Name  : constant String := Line (Line'First .. Colon - 1);
-                        Value : constant String := Trim (Line (Colon + 1 .. Line'Last));
-                     begin
-                        if Same_Name (Name, "content-length") then
-                           if Value'Length = 0 or else Value'Length > 15
-                             or else (for some C of Value => C not in '0' .. '9')
-                           then
-                              Break (R, Malformed);
-                              return;
-                           end if;
-                           declare
-                              V : Long_Long_Integer := 0;
-                           begin
-                              for C of Value loop   --  at most 15 digits
-                                 pragma Loop_Invariant (V in 0 .. 10**15 - 1);
-                                 V := (V * 10 + Long_Long_Integer (Digit (C))) mod 10**15;
-                              end loop;
-                              if Length >= 0 and then Length /= V then
-                                 Break (R, Malformed);   --  two lengths that differ
-                                 return;
-                              end if;
-                              Length := V;
-                           end;
-                        elsif Same_Name (Name, "transfer-encoding") then
-                           if Same_Name (Value, "chunked") and then not Chunking and then not Coded then
-                              Chunking := True;
-                           else
-                              Coded := True;   --  gzip and the rest: not asked for, not read
-                           end if;
-                        elsif Same_Name (Name, "location") then
-                           if Value'Length > Max_Location then
-                              Break (R, Malformed);
-                              return;
-                           end if;
-                           R.Where (1 .. Value'Length) := Value;
-                           R.Where_Size := Value'Length;
-                        end if;
-                     end;
-                  end;
+                  Read_Header (Line, Ok);
+               end if;
+               if not Ok then
+                  Break (R, Malformed);
+                  return;
                end if;
             end;
             Line_Start := Line_End + 2;
@@ -154,27 +194,7 @@ package body Nuntius.HTTP with SPARK_Mode is
          R.Head_Size := 0;   --  an interim answer: the real one follows
          return;
       end if;
-      R.Phase := Reading_Body;
-      if R.Code in 204 | 304 then
-         R.Kind := No_Body;
-         R.Phase := Done;
-      elsif Chunking then
-         R.Kind := Chunked;
-         R.Step := Size;
-         R.Remaining := 0;
-      elsif Length >= 0 then
-         if Length > Long_Long_Integer (R.Max_Body) then
-            Break (R, Too_Large);
-            return;
-         end if;
-         R.Kind := By_Length;
-         R.Remaining := Length;
-         if Length = 0 then
-            R.Phase := Done;
-         end if;
-      else
-         R.Kind := Until_Close;
-      end if;
+      Choose_Body;
    end Read_Head;
 
    procedure Feed (R : in out Reader; Data : Byte_Array; Used : out Natural; Output : out Byte_Array;
