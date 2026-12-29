@@ -1,0 +1,18 @@
+name = "nuntius"
+description = "An HTTPS client in Ada, on Sigillum's TLS 1.3"
+version = "0.1.0"
+authors = ["VulpesPhantasma"]
+maintainers-logins = ["VulpesPhantasma"]
+licenses = "MIT"
+website = "https://github.com/Encephalon-Systems/nuntius"
+tags = ["https", "http", "tls", "client", "spark"]
+project-files = ["nuntius.gpr"]
+executables = ["test_nuntius", "nuntius_get"]
+
+[[depends-on]]
+sigillum = "*"
+
+[configuration]
+generate_ada = false
+generate_gpr = false
+generate_c = false
