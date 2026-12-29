@@ -222,111 +222,131 @@ package body Nuntius.HTTP with SPARK_Mode is
             when 'a' .. 'f' => Integer (B) - Character'Pos ('a') + 10,
             when 'A' .. 'F' => Integer (B) - Character'Pos ('A') + 10,
             when others => -1);
+
+      --  A byte of the head; the head is read when its empty line ends it.
+      procedure Head_Byte (B : Byte) is
+      begin
+         if R.Head_Size = Max_Head then
+            Break (R, Too_Large);
+            return;
+         end if;
+         R.Head_Size := R.Head_Size + 1;
+         R.Head (R.Head_Size) := Character'Val (B);
+         if R.Head_Size >= 4
+           and then R.Head (R.Head_Size - 3 .. R.Head_Size) = ASCII.CR & ASCII.LF & ASCII.CR & ASCII.LF
+         then
+            Read_Head (R);
+         end if;
+      end Head_Byte;
+
+      --  A byte of a chunked body, by where it falls: the size line (and
+      --  its extensions), the data and its CRLF, or the trailers.
+      procedure Chunk_Byte (B : Byte) is
+      begin
+         case R.Step is
+            when Size =>
+               if Hex (B) >= 0 then
+                  if R.Remaining > 2**40 then
+                     Break (R, Too_Large);
+                  else
+                     R.Remaining := R.Remaining * 16 + Long_Long_Integer (Hex (B));
+                  end if;
+               elsif B = Character'Pos (';') then
+                  R.Step := Extension;
+               elsif B = CR then
+                  R.Step := Size_LF;
+               else
+                  Break (R, Malformed);
+               end if;
+            when Extension =>
+               if B = CR then
+                  R.Step := Size_LF;
+               end if;
+            when Size_LF =>
+               if B /= LF then
+                  Break (R, Malformed);
+               elsif R.Remaining = 0 then
+                  R.Step := Trailer;   --  the last chunk: trailers follow
+                  R.Line_Bytes := 0;
+               else
+                  R.Step := In_Data;
+               end if;
+            when In_Data =>
+               Give (B);
+               if R.Remaining > 0 then
+                  R.Remaining := R.Remaining - 1;
+               end if;
+               if R.Remaining = 0 then
+                  R.Step := Data_CR;
+               end if;
+            when Data_CR =>
+               if B = CR then
+                  R.Step := Data_LF;
+               else
+                  Break (R, Malformed);
+               end if;
+            when Data_LF =>
+               if B = LF then
+                  R.Step := Size;
+               else
+                  Break (R, Malformed);
+               end if;
+            when Trailer =>
+               if B = CR then
+                  R.Step := Trailer_LF;
+               elsif R.Line_Bytes >= Max_Head then
+                  Break (R, Too_Large);
+               else
+                  R.Line_Bytes := R.Line_Bytes + 1;
+               end if;
+            when Trailer_LF =>
+               if B /= LF then
+                  Break (R, Malformed);
+               elsif R.Line_Bytes = 0 then
+                  R.Phase := Done;   --  the empty line after the trailers
+               else
+                  R.Line_Bytes := 0;
+                  R.Step := Trailer;
+               end if;
+         end case;
+      end Chunk_Byte;
+
+      --  A byte of the body, read as the head said it comes.
+      procedure Body_Byte (B : Byte) is
+      begin
+         case R.Kind is
+            when By_Length =>
+               Give (B);
+               if R.Remaining > 0 then
+                  R.Remaining := R.Remaining - 1;
+               end if;
+               if R.Remaining = 0 and then R.Phase = Reading_Body then
+                  R.Phase := Done;
+               end if;
+            when Until_Close =>
+               Give (B);
+            when Chunked =>
+               Chunk_Byte (B);
+            when None_Yet | No_Body =>
+               Break (R, Malformed);
+         end case;
+      end Body_Byte;
+
    begin
       Used := 0;
       Length := 0;
       Output := [others => 0];
       while Used < Data'Length and then R.Phase in Reading_Head | Reading_Body loop
-         pragma Loop_Invariant (Length <= Room and then Used < Data'Length);
+         pragma Loop_Invariant (Length <= Room and then Used < Data'Length);   --  for the prover
          exit when R.Phase = Reading_Body and then Length = Room;
          declare
             B : constant Byte := Data (Data'First + Used);
          begin
             Used := Used + 1;
             if R.Phase = Reading_Head then
-               if R.Head_Size = Max_Head then
-                  Break (R, Too_Large);
-               else
-                  R.Head_Size := R.Head_Size + 1;
-                  R.Head (R.Head_Size) := Character'Val (B);
-                  if R.Head_Size >= 4
-                    and then R.Head (R.Head_Size - 3 .. R.Head_Size) = ASCII.CR & ASCII.LF & ASCII.CR & ASCII.LF
-                  then
-                     Read_Head (R);
-                  end if;
-               end if;
+               Head_Byte (B);
             else
-               case R.Kind is
-                  when By_Length =>
-                     Give (B);
-                     if R.Remaining > 0 then
-                        R.Remaining := R.Remaining - 1;
-                     end if;
-                     if R.Remaining = 0 and then R.Phase = Reading_Body then
-                        R.Phase := Done;
-                     end if;
-                  when Until_Close =>
-                     Give (B);
-                  when Chunked =>
-                     case R.Step is
-                        when Size =>
-                           if Hex (B) >= 0 then
-                              if R.Remaining > 2**40 then
-                                 Break (R, Too_Large);
-                              else
-                                 R.Remaining := R.Remaining * 16 + Long_Long_Integer (Hex (B));
-                              end if;
-                           elsif B = Character'Pos (';') then
-                              R.Step := Extension;
-                           elsif B = CR then
-                              R.Step := Size_LF;
-                           else
-                              Break (R, Malformed);
-                           end if;
-                        when Extension =>
-                           if B = CR then
-                              R.Step := Size_LF;
-                           end if;
-                        when Size_LF =>
-                           if B /= LF then
-                              Break (R, Malformed);
-                           elsif R.Remaining = 0 then
-                              R.Step := Trailer;
-                              R.Line_Bytes := 0;
-                           else
-                              R.Step := In_Data;
-                           end if;
-                        when In_Data =>
-                           Give (B);
-                           if R.Remaining > 0 then
-                              R.Remaining := R.Remaining - 1;
-                           end if;
-                           if R.Remaining = 0 then
-                              R.Step := Data_CR;
-                           end if;
-                        when Data_CR =>
-                           if B = CR then
-                              R.Step := Data_LF;
-                           else
-                              Break (R, Malformed);
-                           end if;
-                        when Data_LF =>
-                           if B = LF then
-                              R.Step := Size;
-                           else
-                              Break (R, Malformed);
-                           end if;
-                        when Trailer =>
-                           if B = CR then
-                              R.Step := Trailer_LF;
-                           elsif R.Line_Bytes >= Max_Head then
-                              Break (R, Too_Large);
-                           else
-                              R.Line_Bytes := R.Line_Bytes + 1;
-                           end if;
-                        when Trailer_LF =>
-                           if B /= LF then
-                              Break (R, Malformed);
-                           elsif R.Line_Bytes = 0 then
-                              R.Phase := Done;   --  the empty line after the trailers
-                           else
-                              R.Line_Bytes := 0;
-                              R.Step := Trailer;
-                           end if;
-                     end case;
-                  when None_Yet | No_Body =>
-                     Break (R, Malformed);
-               end case;
+               Body_Byte (B);
             end if;
          end;
       end loop;
